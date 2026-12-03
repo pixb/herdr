@@ -2025,7 +2025,11 @@ impl GhosttyPaneTerminal {
             // M3: a child-initiated screen erase or DECSDM toggle must drop
             // this pane's relayed Sixel images (the VT core keeps Kitty
             // placements on ED, so they would otherwise linger on screen).
-            if crate::sixel::extractor::scan_clear(&bytes[seg_start..seg_end]).is_some()
+            // A cursor home or erase-to-end in a segment after a frame is lf
+            // redrawing its list around the preview: keep the frame just
+            // relayed, so only full-screen/DECSDM clears act here.
+            if crate::sixel::extractor::scan_clear(&bytes[seg_start..seg_end])
+                .is_some_and(|kind| kind.is_full_screen_clear())
                 && !core.sixel_image_ids.is_empty()
             {
                 let ids = core.sixel_image_ids.drain(..).collect::<Vec<_>>();
@@ -5894,6 +5898,40 @@ mod tests {
         assert!(
             core.terminal.kitty_image_placements().unwrap().is_empty(),
             "relayed image removed after ED"
+        );
+        assert!(core.sixel_image_ids.is_empty(), "tracked ids drained");
+    }
+
+    #[test]
+    fn child_cursor_home_and_erase_clear_relayed_sixel_images() {
+        let _guard = sixel_mode_test_lock();
+        crate::sixel::set_mode(None);
+        let (tx, _rx) = mpsc::channel(4);
+        let mut terminal = crate::ghostty::Terminal::new(80, 24, 100).unwrap();
+        terminal.enable_kitty_graphics().unwrap();
+        let pane = GhosttyPaneTerminal::new(terminal, tx.clone()).unwrap();
+        let pane_id = PaneId::from_raw(1);
+
+        pane.process_pty_bytes(pane_id, 0, b"\x1bPq#1;100;0;0!20~\x1b\\", &tx);
+        assert_eq!(
+            pane.core
+                .lock()
+                .unwrap()
+                .terminal
+                .kitty_image_placements()
+                .unwrap()
+                .len(),
+            1,
+            "frame relayed before the preview redraw"
+        );
+
+        // lf homes the cursor and erases to screen end when it repaints a
+        // preview area that no longer shows an image.
+        pane.process_pty_bytes(pane_id, 0, b"\x1b[H\x1b[J", &tx);
+        let core = pane.core.lock().unwrap();
+        assert!(
+            core.terminal.kitty_image_placements().unwrap().is_empty(),
+            "relayed image removed after CUP home and ED"
         );
         assert!(core.sixel_image_ids.is_empty(), "tracked ids drained");
     }

@@ -237,8 +237,28 @@ pub(crate) enum ClearKind {
     FullScreen,
     /// ED `CSI 3 J`: clear the scrollback.
     Scrollback,
+    /// ED `CSI 0 J` / `CSI J`: erase from the cursor to the end of the screen.
+    EraseToEnd,
+    /// ED `CSI 1 J`: erase from the cursor to the start of the screen.
+    EraseUp,
+    /// CUP `CSI H`: cursor home. lf redraws its preview by homing and erasing;
+    /// erase leaves blank cells where the relayed image snapshot is blank too.
+    CursorHome,
     /// DECSDM `CSI ? 80 h/l`: Sixel display/erase mode toggle.
     DecsdmErase,
+}
+
+impl ClearKind {
+    /// Clears that also erase an image painted after this point in the same
+    /// batch. A cursor home or erase-to-end before a frame is handled by the
+    /// batch-level scan; after a frame it is only a list redraw around the
+    /// preview and must not delete the image just painted.
+    pub(crate) fn is_full_screen_clear(self) -> bool {
+        matches!(
+            self,
+            ClearKind::FullScreen | ClearKind::Scrollback | ClearKind::DecsdmErase
+        )
+    }
 }
 
 pub(crate) fn classify_clear(bytes: &[u8]) -> Option<ClearKind> {
@@ -273,10 +293,14 @@ pub(crate) fn classify_clear(bytes: &[u8]) -> Option<ClearKind> {
                 }
             } else if byte == b'J' {
                 return match last_number.unwrap_or(0) {
+                    0 => Some(ClearKind::EraseToEnd),
+                    1 => Some(ClearKind::EraseUp),
                     2 => Some(ClearKind::FullScreen),
                     3 => Some(ClearKind::Scrollback),
                     _ => None,
                 };
+            } else if byte == b'H' && !saw_digit && last_number.is_none() {
+                return Some(ClearKind::CursorHome);
             }
             return None;
         }
@@ -460,22 +484,26 @@ mod tests {
     fn clear_classification_covers_ed_and_decsdm() {
         assert_eq!(classify_clear(b"\x1b[2J"), Some(ClearKind::FullScreen));
         assert_eq!(classify_clear(b"\x1b[3J"), Some(ClearKind::Scrollback));
+        assert_eq!(classify_clear(b"\x1b[1J"), Some(ClearKind::EraseUp));
+        assert_eq!(classify_clear(b"\x1b[J"), Some(ClearKind::EraseToEnd));
+        assert_eq!(classify_clear(b"\x1b[H"), Some(ClearKind::CursorHome));
         assert_eq!(classify_clear(b"\x1b[?80h"), Some(ClearKind::DecsdmErase));
         assert_eq!(classify_clear(b"\x1b[?80l"), Some(ClearKind::DecsdmErase));
-        assert_eq!(classify_clear(b"\x1b[1J"), None);
-        assert_eq!(classify_clear(b"\x1b[J"), None);
         assert_eq!(classify_clear(b"plain text"), None);
-        assert_eq!(classify_clear(b"\x1b[2;1J"), None);
+        assert_eq!(classify_clear(b"\x1b[1;1H"), None);
     }
 
     #[test]
     fn scan_clear_finds_erase_sequences_inside_a_batch() {
         assert_eq!(scan_clear(b"text\x1b[2Jmore"), Some(ClearKind::FullScreen));
+        assert_eq!(scan_clear(b"\x1b[Htext"), Some(ClearKind::CursorHome));
+        assert_eq!(scan_clear(b"\x1b[Jtext"), Some(ClearKind::EraseToEnd));
+        assert_eq!(scan_clear(b"\x1b[1Jtext"), Some(ClearKind::EraseUp));
         assert_eq!(
             scan_clear(b"a\x1b]0;title\x07\x1b[?80l"),
             Some(ClearKind::DecsdmErase)
         );
-        assert_eq!(scan_clear(b"\x1b[1J"), None);
+        assert_eq!(scan_clear(b"\x1b[1;1Htext"), None);
         assert_eq!(scan_clear(b"no clear here"), None);
         assert_eq!(scan_clear(b""), None);
     }
